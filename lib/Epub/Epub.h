@@ -21,6 +21,9 @@ class Epub {
     std::string asin;
     std::string series;
     std::optional<float> seriesIndex;
+    // True only when `series` reflects a real OPF read. A book.bin cache hit
+    // leaves it false so the caller can pay one metadata-only OPF read.
+    bool seriesKnown = false;
   };
 
  private:
@@ -49,7 +52,7 @@ class Epub {
   bool findContentOpfFile(std::string* contentOpfFile, ZipFile* sharedZip = nullptr) const;
   bool parseContentOpf(BookMetadataCache::BookMetadata& bookMetadata, bool writeSpineEntries = true,
                        bool metadataOnly = false, ZipFile* sharedZip = nullptr, bool normalizeLookup = false,
-                       bool* noCoverPathFound = nullptr);
+                       bool* noCoverPathFound = nullptr, SyncMetadata* sync = nullptr);
   bool generateThumbBmpForCover(int height, const std::string& coverImageHref) const;
   bool openProtection();
   bool parseTocNcxFile(ZipFile* sharedZip) const;
@@ -58,13 +61,17 @@ class Epub {
   CssParser::ParseResult parseCssFiles(CssParser::CacheStatus existingCacheStatus) const;
 
  public:
+  // Computes the cache key only; never creates or moves a cache folder.
+  // identityRead reports whether the size and date came from the book.
   static std::string makeCachePath(const std::string& filepath, const std::string& cacheDir,
-                                   const std::string& identitySourcePath);
+                                   const std::string& identitySourcePath, bool* identityRead = nullptr);
+  // Cache of the book now at filepath. Moves its path-only cache from older firmware to the new key.
+  static std::string findCachePath(const std::string& filepath, const std::string& cacheDir);
   explicit Epub(std::string filepath, const std::string& cacheDir);
   ~Epub() = default;
   std::string& getBasePath() { return contentBasePath; }
   bool load(bool buildIfMissing = true, bool skipLoadingCss = false);
-  bool loadMetadata(std::string& title, std::string& author);
+  bool loadMetadata(std::string& title, std::string& author, SyncMetadata* sync = nullptr);
   bool loadSyncMetadata(SyncMetadata& metadata);
   bool clearCache() const;
   void setupCacheDir() const;

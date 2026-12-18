@@ -26,23 +26,53 @@
 #include "Epub/parsers/TocNavParser.h"
 #include "Epub/parsers/TocNcxParser.h"
 
+namespace {
+std::string pathOnlyCachePath(const std::string& filepath, const std::string& cacheDir) {
+  return cacheDir + "/epub_" + std::to_string(std::hash<std::string>{}(filepath));
+}
+}  // namespace
+
 std::string Epub::makeCachePath(const std::string& filepath, const std::string& cacheDir,
-                                const std::string& identitySourcePath) {
+                                const std::string& identitySourcePath, bool* identityRead) {
   uint64_t fileSize = 0;
   uint32_t modificationTime = 0;
-  if (HalFile source = Storage.open(identitySourcePath.c_str())) {
+  HalFile source = Storage.open(identitySourcePath.c_str());
+  if (source) {
     fileSize = source.fileSize64();
     modificationTime = source.modificationTime();
   } else {
     LOG_ERR("EBP", "Could not open book to identify cache: %s", identitySourcePath.c_str());
   }
+  if (identityRead) *identityRead = static_cast<bool>(source);
 
-  return cacheDir + "/epub_" + std::to_string(std::hash<std::string>{}(filepath)) + "_" + std::to_string(fileSize) +
-         "_" + std::to_string(modificationTime);
+  return pathOnlyCachePath(filepath, cacheDir) + "_" + std::to_string(fileSize) + "_" +
+         std::to_string(modificationTime);
+}
+
+std::string Epub::findCachePath(const std::string& filepath, const std::string& cacheDir) {
+  bool identityRead = false;
+  const std::string path = makeCachePath(filepath, cacheDir, filepath, &identityRead);
+  const std::string legacy = pathOnlyCachePath(filepath, cacheDir);
+  if (Storage.exists(path.c_str()) || !Storage.exists(legacy.c_str())) return path;
+  // An unread book gives a "_0_0" key; keep the old cache until it can be read.
+  if (!identityRead) return legacy;
+  // Sections store image paths inside the old folder, so drop them before the
+  // move. Rebuilt sections restore the position from the text offset in progress.bin.
+  const std::string sections = legacy + "/sections";
+  if (Storage.exists(sections.c_str()) && !Storage.removeDir(sections.c_str())) {
+    LOG_ERR("EBP", "Failed to clear old sections: %s", sections.c_str());
+    return legacy;
+  }
+  if (!Storage.rename(legacy.c_str(), path.c_str())) {
+    LOG_ERR("EBP", "Failed to move cache %s -> %s", legacy.c_str(), path.c_str());
+    return legacy;
+  }
+  LOG_INF("EBP", "Moved cache %s -> %s", legacy.c_str(), path.c_str());
+  return path;
 }
 
 Epub::Epub(std::string filepath, const std::string& cacheDir) : filepath(std::move(filepath)) {
-  cachePath = makeCachePath(this->filepath, cacheDir, this->filepath);
+  cachePath = findCachePath(this->filepath, cacheDir);
 }
 
 bool Epub::findContentOpfFile(std::string* contentOpfFile, ZipFile* sharedZip) const {
@@ -83,7 +113,7 @@ bool Epub::findContentOpfFile(std::string* contentOpfFile, ZipFile* sharedZip) c
 
 bool Epub::parseContentOpf(BookMetadataCache::BookMetadata& bookMetadata, const bool writeSpineEntries,
                            const bool metadataOnly, ZipFile* sharedZip, const bool normalizeLookup,
-                           bool* noCoverPathFound) {
+                           bool* noCoverPathFound, SyncMetadata* sync) {
   std::string contentOpfFilePath;
   if (!findContentOpfFile(&contentOpfFilePath, sharedZip)) {
     LOG_ERR("EBP", "Could not find content.opf in zip");
@@ -124,8 +154,17 @@ bool Epub::parseContentOpf(BookMetadataCache::BookMetadata& bookMetadata, const 
   bookMetadata.title = utf8ComposeNfc(opfParser.title);
   bookMetadata.author = utf8ComposeNfc(opfParser.author);
   bookMetadata.language = opfParser.language;
+  const auto captureSyncMetadata = [&] {
+    if (sync == nullptr) return;
+    // Same NFC treatment as title/author, so the cached-book path and this one
+    // write byte-compatible series names into the Library index.
+    sync->series = utf8ComposeNfc(opfParser.series);
+    sync->seriesIndex = opfParser.seriesIndex;
+    sync->seriesKnown = opfParser.metadataParsed();
+  };
 
   if (metadataOnly) {
+    captureSyncMetadata();
     LOG_DBG("EBP", "Successfully parsed package metadata");
     return true;
   }
@@ -192,6 +231,7 @@ bool Epub::parseContentOpf(BookMetadataCache::BookMetadata& bookMetadata, const 
     cssFiles = opfParser.cssFiles;
   }
 
+  captureSyncMetadata();
   LOG_DBG("EBP", "Successfully parsed content.opf");
   return true;
 }
@@ -697,9 +737,10 @@ bool Epub::load(const bool buildIfMissing, const bool skipLoadingCss) {
   return true;
 }
 
-bool Epub::loadMetadata(std::string& title, std::string& author) {
+bool Epub::loadMetadata(std::string& title, std::string& author, SyncMetadata* sync) {
   title.clear();
   author.clear();
+  if (sync != nullptr) *sync = {};
 
   if (Txt::isTxtOrMd(filepath)) {
     title = utf8ComposeNfc(FsHelpers::getFileNameWithoutExtension(filepath));
@@ -724,7 +765,8 @@ bool Epub::loadMetadata(std::string& title, std::string& author) {
   }
 
   BookMetadataCache::BookMetadata metadata;
-  const bool loaded = parseContentOpf(metadata, /*writeSpineEntries=*/false, /*metadataOnly=*/true, &zip);
+  const bool loaded =
+      parseContentOpf(metadata, /*writeSpineEntries=*/false, /*metadataOnly=*/true, &zip, false, nullptr, sync);
   zip.close();
   if (!loaded) return false;
 
@@ -767,8 +809,9 @@ bool Epub::loadSyncMetadata(SyncMetadata& metadata) {
 
   metadata.isbn = std::move(parser.isbn);
   metadata.asin = std::move(parser.asin);
-  metadata.series = std::move(parser.series);
+  metadata.series = utf8ComposeNfc(parser.series);
   metadata.seriesIndex = parser.seriesIndex;
+  metadata.seriesKnown = parser.metadataParsed();
   return true;
 }
 

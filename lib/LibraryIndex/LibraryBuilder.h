@@ -2,8 +2,8 @@
 
 // Builds the CLX1 index by walking the SD card once.
 //
-// The walk derives filename fallbacks and can read title and author metadata from
-// EPUBs. Fresh metadata is reused from the previous index.
+// The walk derives filename fallbacks and can read title, author, and series
+// metadata from EPUBs. Fresh metadata is reused from the previous index.
 //
 // Shape of the build, and why:
 //
@@ -55,6 +55,7 @@ struct BuildStats {
   uint16_t metadataReused = 0;
   bool indexReplaced = false;
   bool ranksDegraded = false;
+  bool seriesDegraded = false;
   bool dedupDegraded = false;
 };
 
@@ -76,8 +77,8 @@ const char* libraryIndexPath();
 bool markLibraryIndexDirty();
 bool isLibraryIndexDirty();
 
-// Whether `path` (a full path or a bare name) passes the walk's name filter: a
-// book extension, and no hidden or system folder or file name.
+// Whether `path` passes the walk's filter: a book extension, and no hidden,
+// system, or root-level generated file. Bare names are treated as root files.
 bool isLibraryBookFile(std::string_view path);
 
 }  // namespace library
