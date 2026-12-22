@@ -11,14 +11,16 @@
 //   header        64 bytes of struct, padded to 512
 //   folders       F variable-length records; the id of a folder IS its ordinal
 //   records       N x exactly 128 bytes, in folded-title order
-//   permutations  authorOrder[N] then arrivalOrder[N], both u16
-//   names         path hash, filename, display author, title, and source author blobs
+//   permutations  authorOrder[N], arrivalOrder[N], seriesOrder[N], seriesDescOrder[N], all u16
+//   names         path hash, filename, display author, title, source author, and series blobs
 //
 // The fixed 128-byte record stride is the load-bearing choice: record k lives at
 // recordStart + 128k, so paging is O(1) in every sort order with no offset
 // table; 32 records fill a 4096-byte buffer exactly, so a streaming scan never
 // straddles a record; and since recordStart is 512-aligned and 128 divides 512,
 // every chunk read is aligned by construction rather than by remembering to.
+
+#include <Fnv1a.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -28,7 +30,7 @@ namespace library {
 inline constexpr char CLIX_MAGIC[4] = {'C', 'L', 'X', '1'};
 // Bumping this is the whole migration: an index from an older version fails
 // validation and is rebuilt. No previous development format is accepted.
-inline constexpr uint8_t CLIX_FORMAT_VERSION = 2;
+inline constexpr uint8_t CLIX_FORMAT_VERSION = 4;
 
 // Bump when the fold or a permutation's sort key changes.
 // Forces fold and ranks to be rebuilt while firstSeen values are preserved, so
@@ -46,24 +48,30 @@ inline constexpr uint16_t CLIX_MAX_RECORDS = 4096;
 // Complete-path fingerprint stored in front of every record's name blob.
 // Shared by the builder's reconciliation and the browser's recent-book lookup,
 // which must agree byte-for-byte on the hash of the same path.
-inline uint64_t clixPathHash(const char* data, const size_t len) {
-  uint64_t hash = 14695981039346656037ULL;  // FNV-1a 64
-  for (size_t i = 0; i < len; i++) {
-    hash ^= static_cast<unsigned char>(data[i]);
-    hash *= 1099511628211ULL;
-  }
-  return hash;
-}
+inline uint64_t clixPathHash(const char* data, const size_t len) { return fnv1a::hash64(data, len); }
 
 enum ClixFlags : uint8_t {
   CLIX_FLAG_RANKS_DEGRADED = 1 << 0,
   CLIX_FLAG_DEDUP_DEGRADED = 1 << 1,
+  // The series key array could not be allocated, so both series permutations
+  // were written in record (title) order. Readers hide the Series tab rather
+  // than show groups that are not contiguous. Older readers ignore unknown
+  // header flags, so this does not need a format-version bump.
+  CLIX_FLAG_SERIES_DEGRADED = 1 << 2,
 };
 
+// Header flags are advisory: a reader ignores bits it does not know, so adding
+// one stays compatible with older firmware. Do not repurpose an existing bit.
+// Record metadataStatus is the field that rejects undefined bits (see
+// LibraryIndexFile::readRecord).
 enum ClixMetadataStatus : uint8_t {
   CLIX_METADATA_NOT_ATTEMPTED = 0,
   CLIX_METADATA_EXTRACTED = 1,
   CLIX_METADATA_FAILED = 2,
+  // Set alongside EXTRACTED when the EPUB's series fields were read. The series
+  // itself may legitimately be empty; without this bit a series read failure is
+  // retried on the next rebuild.
+  CLIX_METADATA_SERIES_READ = 1 << 2,
 };
 
 #pragma pack(push, 1)
@@ -123,7 +131,8 @@ inline void layoutSections(ClixHeader& h, const uint32_t folderBytes, const uint
   h.folderLen = folderBytes;
   h.recordStart = alignUp(h.folderStart + folderBytes);
   h.permStart = alignUp(h.recordStart + static_cast<uint32_t>(h.bookCount) * sizeof(ClixRecord));
-  h.nameStart = alignUp(h.permStart + static_cast<uint32_t>(h.bookCount) * 2u * sizeof(uint16_t));
+  // Four permutations: author, arrival, series ascending, series descending.
+  h.nameStart = alignUp(h.permStart + static_cast<uint32_t>(h.bookCount) * 4u * sizeof(uint16_t));
   h.nameLen = nameBytes;
   h.selfSize = h.nameStart + nameBytes;
 }
@@ -136,6 +145,12 @@ inline uint32_t authorOrderOffset(const ClixHeader& h, const uint16_t k) {
 }
 inline uint32_t arrivalOrderOffset(const ClixHeader& h, const uint16_t k) {
   return h.permStart + (static_cast<uint32_t>(h.bookCount) + k) * sizeof(uint16_t);
+}
+inline uint32_t seriesOrderOffset(const ClixHeader& h, const uint16_t k) {
+  return h.permStart + (static_cast<uint32_t>(h.bookCount) * 2u + k) * sizeof(uint16_t);
+}
+inline uint32_t seriesDescOrderOffset(const ClixHeader& h, const uint16_t k) {
+  return h.permStart + (static_cast<uint32_t>(h.bookCount) * 3u + k) * sizeof(uint16_t);
 }
 
 // Why a loaded index was rejected. Reported rather than swallowed so a rebuild
